@@ -19,6 +19,7 @@ use paas_server::config::{AuthTypeConfig, ServerConfig};
 use paas_server::pep_crypto::*;
 use paas_server::session_storage::*;
 use std::env;
+use std::time::Duration;
 
 /// Batches of a few thousand records are several megabytes, over the 2 MB that actix allows by default.
 /// The limit applies to authenticated users only: nothing else reads a request body.
@@ -306,7 +307,10 @@ async fn main() -> std::io::Result<()> {
                     ),
             )
     })
-    .client_request_timeout(server_config.request_timeout);
+    .client_request_timeout(server_config.request_timeout)
+    // Longer than clients keep idle connections (90 seconds for reqwest), so that the server does not
+    // close one just when a client sends a request over it.
+    .keep_alive(Duration::from_secs(120));
 
     if let Some(workers) = server_config.workers {
         info!("Using {} workers for the server", workers);
