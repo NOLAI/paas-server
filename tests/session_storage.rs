@@ -54,7 +54,7 @@ fn listing_does_not_leak_sessions_of_prefixed_usernames() {
 fn session_exists_is_scoped_to_owner() {
     let storage = storage();
     let al_x_id = storage.start_session("al_x".to_string()).unwrap();
-    let ctx = EncryptionContext::from(&al_x_id);
+    let ctx = EncryptionContext::from(al_x_id.as_str());
 
     assert!(storage
         .session_exists("al_x".to_string(), ctx.clone())
@@ -66,7 +66,7 @@ fn session_exists_is_scoped_to_owner() {
 fn end_session_removes_only_own_session() {
     let storage = storage();
     let alice_id = storage.start_session("alice".to_string()).unwrap();
-    let ctx = EncryptionContext::from(&alice_id);
+    let ctx = EncryptionContext::from(alice_id.as_str());
 
     storage.end_session("al".to_string(), ctx.clone()).unwrap();
     assert!(storage

@@ -1,5 +1,4 @@
 use actix_web::{http::StatusCode, HttpResponse, ResponseError};
-use libpep::errors::BatchError;
 use log::{error, warn};
 use serde_json::json;
 use thiserror::Error;
@@ -24,11 +23,11 @@ pub enum PAASServerError {
     #[error("Access denied: not allowed to transcrypt from {from} to {to}")]
     AccessDenied { from: String, to: String },
 
-    #[error(transparent)]
-    BatchError(#[from] BatchError),
-
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
+
+    #[error("Internal error")]
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl ResponseError for PAASServerError {
@@ -40,8 +39,8 @@ impl ResponseError for PAASServerError {
             Self::InvalidSession(_) => StatusCode::NOT_FOUND,
             Self::UnauthorizedSession => StatusCode::FORBIDDEN,
             Self::AccessDenied { .. } => StatusCode::FORBIDDEN,
-            Self::BatchError(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -97,12 +96,11 @@ impl ResponseError for PAASServerError {
                     to
                 );
             }
-            Self::BatchError(batch_error) => {
-                warn!(
-                    "Batch operation error: status_code={}, error={}, details={:?}",
+            Self::Internal(source) => {
+                error!(
+                    "Internal error: status_code={}, source={:?}",
                     status.as_u16(),
-                    error_message,
-                    batch_error
+                    source
                 );
             }
             Self::Unauthorized(message) => {

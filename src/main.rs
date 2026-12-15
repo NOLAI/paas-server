@@ -2,7 +2,7 @@ use actix_cors::Cors;
 use actix_web::middleware::Logger;
 use actix_web::{web, App, HttpServer};
 use libpep::client::prelude::{EncryptedAttribute, EncryptedPseudonym};
-use libpep::data::json::EncryptedPEPJSONValue;
+use libpep::data::json::EncryptedPepJsonValue;
 use libpep::data::long::{LongEncryptedAttribute, LongEncryptedPseudonym};
 use libpep::data::records::{EncryptedRecord, LongEncryptedRecord};
 use log::info;
@@ -19,6 +19,10 @@ use paas_server::config::{AuthTypeConfig, ServerConfig};
 use paas_server::pep_crypto::*;
 use paas_server::session_storage::*;
 use std::env;
+
+/// Batches of a few thousand records are several megabytes, over the 2 MB that actix allows by default.
+/// The limit applies to authenticated users only: nothing else reads a request body.
+const MAX_REQUEST_SIZE: usize = 64 * 1024 * 1024;
 
 async fn build_auth(server_config: &ServerConfig) -> Authentication<AuthType> {
     match server_config.auth_type {
@@ -155,6 +159,7 @@ async fn main() -> std::io::Result<()> {
                 web::scope(paas_api::paths::API_BASE)
                     .app_data(web::Data::new(paas_system_id.clone()))
                     .app_data(web::Data::new(session_storage.clone()))
+                    .app_data(web::JsonConfig::default().limit(MAX_REQUEST_SIZE))
                     .route("/health", web::get().to(health))
                     .route(paas_api::paths::STATUS, web::get().to(status))
                     .service(
@@ -258,9 +263,9 @@ async fn main() -> std::io::Result<()> {
                                 web::post().to(transcrypt::<LongEncryptedRecord>),
                             )
                             .route(
-                                paas_api::paths::transcrypt_path::<EncryptedPEPJSONValue>()
+                                paas_api::paths::transcrypt_path::<EncryptedPepJsonValue>()
                                     .as_str(),
-                                web::post().to(transcrypt::<EncryptedPEPJSONValue>),
+                                web::post().to(transcrypt::<EncryptedPepJsonValue>),
                             )
                             // Batch transcryption routes
                             .route(
@@ -294,9 +299,9 @@ async fn main() -> std::io::Result<()> {
                                 web::post().to(transcrypt_batch::<LongEncryptedRecord>),
                             )
                             .route(
-                                paas_api::paths::transcrypt_batch_path::<EncryptedPEPJSONValue>()
+                                paas_api::paths::transcrypt_batch_path::<EncryptedPepJsonValue>()
                                     .as_str(),
-                                web::post().to(transcrypt_batch::<EncryptedPEPJSONValue>),
+                                web::post().to(transcrypt_batch::<EncryptedPepJsonValue>),
                             ),
                     ),
             )
