@@ -5,7 +5,8 @@ use crate::session_storage::SessionStorage;
 use actix_web::web::Data;
 use actix_web::{web, HttpResponse};
 use libpep::contexts::EncryptionContext;
-use libpep::data::traits::{HasStructure, Pseudonymizable, Rekeyable, Transcryptable};
+use libpep::data::batch::EncryptedBatch;
+use libpep::data::traits::{Encrypted, HasStructure, Pseudonymizable, Rekeyable, Transcryptable};
 use libpep::factors::{
     AttributeRekeyInfo, PseudonymRekeyInfo, PseudonymizationInfo, TranscryptionInfo,
 };
@@ -13,6 +14,7 @@ use libpep::group::Ristretto255;
 use libpep::keys::RekeyPublicKey;
 use libpep::transcryptor::{DistributedTranscryptor, Transcryptor};
 use log::{debug, error, info, warn};
+use paas_api::json_batch::JsonBatch;
 use paas_api::transcrypt::{
     PseudonymizationBatchRequest, PseudonymizationBatchResponse, PseudonymizationRequest,
     PseudonymizationResponse, PublicKeyOf, RekeyBatchRequest, RekeyBatchResponse, RekeyRequest,
@@ -50,6 +52,29 @@ impl RekeyInfoFor for AttributeRekeyInfo {
     ) -> Self {
         transcryptor.attribute_rekey_info(session_from, session_to)
     }
+}
+
+/// Decode, convert and encode a batch, outside the threads that accept requests. Returns the result and
+/// the number of items.
+async fn convert_batch<T>(
+    batch: JsonBatch<T>,
+    convert: impl FnOnce(&mut EncryptedBatch<T>) + Send + 'static,
+) -> Result<(JsonBatch<T>, usize), PAASServerError>
+where
+    T: Encrypted + HasStructure + Serialize + DeserializeOwned + 'static,
+    PublicKeyOf<T>: Serialize + DeserializeOwned,
+{
+    web::block(move || {
+        let mut batch = batch
+            .decode()
+            .map_err(|e| PAASServerError::InvalidBatch(e.to_string()))?;
+        convert(&mut batch);
+        let result =
+            JsonBatch::encode(&batch).map_err(|e| PAASServerError::Internal(Box::new(e)))?;
+        Ok((result, batch.len()))
+    })
+    .await
+    .map_err(|e| PAASServerError::Internal(Box::new(e)))?
 }
 
 pub async fn pseudonymize<T>(
@@ -146,16 +171,10 @@ where
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
-    let batch_size = request.encrypted.len();
 
     debug!(
-        "Processing batch pseudonymization request: domain={:?}→{:?} session={:?}→{:?} count={} {}",
-        request.domain_from,
-        request.domain_to,
-        request.session_from,
-        request.session_to,
-        batch_size,
-        *user
+        "Processing batch pseudonymization request: domain={:?}→{:?} session={:?}→{:?} {}",
+        request.domain_from, request.domain_to, request.session_from, request.session_to, *user
     );
 
     if !access_rules.has_access(&user, &request.domain_from, &request.domain_to) {
@@ -198,13 +217,10 @@ where
         &request.session_to,
     );
 
-    let mut result = request.encrypted;
-    let result = web::block(move || {
-        result.pseudonymize(&pseudonymization_info, &mut rand::rng());
-        result
+    let (result, batch_size) = convert_batch(request.encrypted, move |batch| {
+        batch.pseudonymize(&pseudonymization_info, &mut rand::rng())
     })
-    .await
-    .map_err(|e| PAASServerError::Internal(Box::new(e)))?;
+    .await?;
 
     info!(
         "Pseudonymized batch: domain={:?}→{:?} session={:?}→{:?} count={} {}",
@@ -306,24 +322,20 @@ where
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
-    let batch_size = request.encrypted.len();
 
     debug!(
-        "Processing batch rekey request: session={:?}→{:?} count={} {}",
-        request.session_from, request.session_to, batch_size, *user
+        "Processing batch rekey request: session={:?}→{:?} {}",
+        request.session_from, request.session_to, *user
     );
     validate_rekey_request(&request.session_to, &user, session_storage.as_ref())?;
 
     let rekey_info =
         T::RekeyInfo::rekey_info_for(&pep_system, &request.session_from, &request.session_to);
 
-    let mut result = request.encrypted;
-    let result = web::block(move || {
-        result.rekey(&rekey_info, &mut rand::rng());
-        result
+    let (result, batch_size) = convert_batch(request.encrypted, move |batch| {
+        batch.rekey(&rekey_info, &mut rand::rng())
     })
-    .await
-    .map_err(|e| PAASServerError::Internal(Box::new(e)))?;
+    .await?;
 
     info!(
         "Rekeyed batch: session={:?}→{:?} count={} {}",
@@ -423,16 +435,10 @@ where
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
-    let batch_size = request.encrypted.len();
 
     debug!(
-        "Processing transcrypt batch request: domain={:?}→{:?} session={:?}→{:?} count={} {}",
-        request.domain_from,
-        request.domain_to,
-        request.session_from,
-        request.session_to,
-        batch_size,
-        *user
+        "Processing transcrypt batch request: domain={:?}→{:?} session={:?}→{:?} {}",
+        request.domain_from, request.domain_to, request.session_from, request.session_to, *user
     );
 
     if !access_rules.has_access(&user, &request.domain_from, &request.domain_to) {
@@ -475,13 +481,10 @@ where
         &request.session_to,
     );
 
-    let mut result = request.encrypted;
-    let result = web::block(move || {
-        result.transcrypt(&transcryption_info, &mut rand::rng());
-        result
+    let (result, batch_size) = convert_batch(request.encrypted, move |batch| {
+        batch.transcrypt(&transcryption_info, &mut rand::rng())
     })
-    .await
-    .map_err(|e| PAASServerError::Internal(Box::new(e)))?;
+    .await?;
 
     info!(
         "Transcrypted: domain={:?}→{:?} session={:?}→{:?} count={} {}",

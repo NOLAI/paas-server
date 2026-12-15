@@ -26,6 +26,9 @@ pub enum PAASServerError {
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
 
+    #[error("Invalid batch: {0}")]
+    InvalidBatch(String),
+
     #[error("Internal error")]
     Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
@@ -40,6 +43,7 @@ impl ResponseError for PAASServerError {
             Self::UnauthorizedSession => StatusCode::FORBIDDEN,
             Self::AccessDenied { .. } => StatusCode::FORBIDDEN,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::InvalidBatch(_) => StatusCode::BAD_REQUEST,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -94,6 +98,13 @@ impl ResponseError for PAASServerError {
                     error_message,
                     from,
                     to
+                );
+            }
+            Self::InvalidBatch(_) => {
+                warn!(
+                    "Invalid batch: status_code={}, error={}",
+                    status.as_u16(),
+                    error_message
                 );
             }
             Self::Internal(source) => {

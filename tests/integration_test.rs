@@ -213,8 +213,9 @@ async fn test_transcrypt_batch_of_json() {
     assert_eq!(resp.status(), 200);
     let response: TranscryptionBatchResponse<EncryptedPepJsonValue> =
         serde_json::from_slice(&to_bytes(resp.into_body()).await.unwrap()).unwrap();
-    assert_eq!(*response.result.public_key(), keys.public());
-    let mut result: Vec<_> = decrypt_batch(&response.result, &keys)
+    let batch = response.result.decode().unwrap();
+    assert_eq!(*batch.public_key(), keys.public());
+    let mut result: Vec<_> = decrypt_batch(&batch, &keys)
         .unwrap()
         .iter()
         .map(|record| record.to_value().unwrap())
@@ -230,6 +231,11 @@ async fn test_transcrypt_batch_of_json() {
         .zip(pseudonyms.iter().map(pseudonym_in_domain2))
         .collect();
     assert_eq!(result, expected);
+
+    // A batch with something that is not a ciphertext
+    let mut invalid = body.clone();
+    invalid["encrypted"]["items"][3] = json!("x");
+    assert_eq!(send(&invalid).await.unwrap().status(), 400);
 
     // Not allowed by the access rules, and a session of somebody else.
     body["domain_to"] = json!(PseudonymizationDomain::from("domain3"));
