@@ -180,7 +180,7 @@ impl SessionStorage for RedisSessionStorage {
             .filter_map(|key| key.ok())
             .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
             .filter(|session_id| is_session_of(session_id, &username))
-            .map(|session_id| EncryptionContext::from(&session_id))
+            .map(EncryptionContext::from)
             .collect();
         Ok(sessions)
     }

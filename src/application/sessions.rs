@@ -23,7 +23,7 @@ pub async fn start_session(
             PAASServerError::SessionError(Box::new(e))
         })?;
 
-    let ec_context = EncryptionContext::from(&session_id.clone());
+    let ec_context = EncryptionContext::from(session_id.as_str());
 
     info!("Started session: session={:?} {}", session_id, *user);
 

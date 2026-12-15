@@ -24,3 +24,9 @@ A Dockerfile is provided to build a server image.
 ```bash
 docker build -t paas-server
 ```
+
+## Upgrading to 0.15
+
+- Clients have to be on version 0.15 too. Older clients are refused.
+- **Pseudonyms change.** Since version 0.14, `libpep` derives other factors from the same secrets. Pseudonyms that were stored before the upgrade have to be converted.
+- Batches are transcrypted on multiple threads. Set `RAYON_NUM_THREADS` to limit how many; the default is the number of available CPUs.

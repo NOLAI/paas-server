@@ -19,7 +19,7 @@ pub struct AccessRules {
 impl AccessRules {
     pub fn load(file_path: &str) -> Self {
         let file = std::fs::read_to_string(file_path).expect("Failed to read access rules file");
-        serde_yml::from_str(&file).expect("Failed to parse access rules file")
+        serde_norway::from_str(&file).expect("Failed to parse access rules file")
     }
     fn get_currently_valid_permissions(&self) -> Vec<&Permission> {
         self.allow

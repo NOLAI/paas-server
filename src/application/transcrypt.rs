@@ -5,16 +5,23 @@ use crate::session_storage::SessionStorage;
 use actix_web::web::Data;
 use actix_web::{web, HttpResponse};
 use libpep::contexts::EncryptionContext;
-use libpep::data::traits::{HasStructure, Pseudonymizable, Rekeyable, Transcryptable};
-use libpep::factors::{AttributeRekeyInfo, PseudonymRekeyInfo};
+use libpep::data::batch::EncryptedBatch;
+use libpep::data::traits::{Encrypted, HasStructure, Pseudonymizable, Rekeyable, Transcryptable};
+use libpep::factors::{
+    AttributeRekeyInfo, PseudonymRekeyInfo, PseudonymizationInfo, TranscryptionInfo,
+};
+use libpep::group::Ristretto255;
+use libpep::keys::RekeyPublicKey;
 use libpep::transcryptor::{DistributedTranscryptor, Transcryptor};
 use log::{debug, error, info, warn};
+use paas_api::json_batch::JsonBatch;
 use paas_api::transcrypt::{
     PseudonymizationBatchRequest, PseudonymizationBatchResponse, PseudonymizationRequest,
-    PseudonymizationResponse, RekeyBatchRequest, RekeyBatchResponse, RekeyRequest, RekeyResponse,
-    TranscryptionBatchRequest, TranscryptionBatchResponse, TranscryptionRequest,
+    PseudonymizationResponse, PublicKeyOf, RekeyBatchRequest, RekeyBatchResponse, RekeyRequest,
+    RekeyResponse, TranscryptionBatchRequest, TranscryptionBatchResponse, TranscryptionRequest,
     TranscryptionResponse,
 };
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 /// Derives the rekey info matching an encrypted type's [`Rekeyable::RekeyInfo`], so the
@@ -47,6 +54,29 @@ impl RekeyInfoFor for AttributeRekeyInfo {
     }
 }
 
+/// Decode, convert and encode a batch, outside the threads that accept requests. Returns the result and
+/// the number of items.
+async fn convert_batch<T>(
+    batch: JsonBatch<T>,
+    convert: impl FnOnce(&mut EncryptedBatch<T>) + Send + 'static,
+) -> Result<(JsonBatch<T>, usize), PAASServerError>
+where
+    T: Encrypted + HasStructure + Serialize + DeserializeOwned + 'static,
+    PublicKeyOf<T>: Serialize + DeserializeOwned,
+{
+    web::block(move || {
+        let mut batch = batch
+            .decode()
+            .map_err(|e| PAASServerError::InvalidBatch(e.to_string()))?;
+        convert(&mut batch);
+        let result =
+            JsonBatch::encode(&batch).map_err(|e| PAASServerError::Internal(Box::new(e)))?;
+        Ok((result, batch.len()))
+    })
+    .await
+    .map_err(|e| PAASServerError::Internal(Box::new(e)))?
+}
+
 pub async fn pseudonymize<T>(
     item: web::Json<PseudonymizationRequest<T>>,
     access_rules: Data<AccessRules>,
@@ -55,7 +85,9 @@ pub async fn pseudonymize<T>(
     user: web::ReqData<AuthInfo>,
 ) -> Result<HttpResponse, PAASServerError>
 where
-    T: Pseudonymizable + Serialize,
+    T: Pseudonymizable<Group = Ristretto255> + Serialize + DeserializeOwned,
+    PublicKeyOf<T>: Serialize + DeserializeOwned,
+    PseudonymizationInfo: RekeyPublicKey<PublicKeyOf<T>>,
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
@@ -105,14 +137,20 @@ where
         &request.session_to,
     );
 
-    let result = pep_system.pseudonymize(&request.encrypted, &pseudonymization_info);
+    let result = pep_system.pseudonymize(
+        &request.encrypted,
+        &pseudonymization_info,
+        &request.public_key,
+        &mut rand::rng(),
+    );
+    let public_key = pseudonymization_info.rekey_public_key(&request.public_key);
 
     info!(
         "Pseudonymized: domain={:?}→{:?} session={:?}→{:?} {}",
         request.domain_from, request.domain_to, request.session_from, request.session_to, *user
     );
 
-    Ok(HttpResponse::Ok().json(PseudonymizationResponse { result }))
+    Ok(HttpResponse::Ok().json(PseudonymizationResponse { result, public_key }))
 }
 
 pub async fn pseudonymize_batch<T>(
@@ -123,20 +161,20 @@ pub async fn pseudonymize_batch<T>(
     user: web::ReqData<AuthInfo>,
 ) -> Result<HttpResponse, PAASServerError>
 where
-    T: Pseudonymizable + Serialize + Clone + HasStructure,
+    T: Pseudonymizable<Group = Ristretto255>
+        + HasStructure
+        + Serialize
+        + DeserializeOwned
+        + 'static,
+    PublicKeyOf<T>: Serialize + DeserializeOwned,
+    PseudonymizationInfo: RekeyPublicKey<PublicKeyOf<T>>,
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
-    let batch_size = request.encrypted.len();
 
     debug!(
-        "Processing batch pseudonymization request: domain={:?}→{:?} session={:?}→{:?} count={} {}",
-        request.domain_from,
-        request.domain_to,
-        request.session_from,
-        request.session_to,
-        batch_size,
-        *user
+        "Processing batch pseudonymization request: domain={:?}→{:?} session={:?}→{:?} {}",
+        request.domain_from, request.domain_to, request.session_from, request.session_to, *user
     );
 
     if !access_rules.has_access(&user, &request.domain_from, &request.domain_to) {
@@ -172,9 +210,6 @@ where
         ));
     }
 
-    let mut encrypted_pseudonyms = request.encrypted.clone();
-    let mut rng = rand::rng();
-
     let pseudonymization_info = pep_system.pseudonymization_info(
         &request.domain_from,
         &request.domain_to,
@@ -182,11 +217,10 @@ where
         &request.session_to,
     );
 
-    let msg_out = pep_system.pseudonymize_batch(
-        &mut encrypted_pseudonyms,
-        &pseudonymization_info,
-        &mut rng,
-    )?;
+    let (result, batch_size) = convert_batch(request.encrypted, move |batch| {
+        batch.pseudonymize(&pseudonymization_info, &mut rand::rng())
+    })
+    .await?;
 
     info!(
         "Pseudonymized batch: domain={:?}→{:?} session={:?}→{:?} count={} {}",
@@ -198,9 +232,7 @@ where
         *user
     );
 
-    Ok(HttpResponse::Ok().json(PseudonymizationBatchResponse {
-        result: Vec::from(msg_out),
-    }))
+    Ok(HttpResponse::Ok().json(PseudonymizationBatchResponse { result }))
 }
 
 #[allow(unreachable_code)]
@@ -243,8 +275,9 @@ pub async fn rekey<T>(
     user: web::ReqData<AuthInfo>,
 ) -> Result<HttpResponse, PAASServerError>
 where
-    T: Rekeyable + Serialize,
-    <T as Rekeyable>::RekeyInfo: RekeyInfoFor,
+    T: Rekeyable<Group = Ristretto255> + Serialize + DeserializeOwned,
+    PublicKeyOf<T>: Serialize + DeserializeOwned,
+    T::RekeyInfo: RekeyInfoFor + RekeyPublicKey<PublicKeyOf<T>>,
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
@@ -259,14 +292,20 @@ where
     let rekey_info =
         T::RekeyInfo::rekey_info_for(&pep_system, &request.session_from, &request.session_to);
 
-    let result = pep_system.rekey(&request.encrypted, &rekey_info);
+    let result = pep_system.rekey(
+        &request.encrypted,
+        &rekey_info,
+        &request.public_key,
+        &mut rand::rng(),
+    );
+    let public_key = rekey_info.rekey_public_key(&request.public_key);
 
     info!(
         "Rekeyed: session={:?}→{:?} {}",
         request.session_from, request.session_to, *user
     );
 
-    Ok(HttpResponse::Ok().json(RekeyResponse { result }))
+    Ok(HttpResponse::Ok().json(RekeyResponse { result, public_key }))
 }
 
 pub async fn rekey_batch<T>(
@@ -277,35 +316,33 @@ pub async fn rekey_batch<T>(
     user: web::ReqData<AuthInfo>,
 ) -> Result<HttpResponse, PAASServerError>
 where
-    T: Rekeyable + Serialize + Clone + HasStructure,
-    <T as Rekeyable>::RekeyInfo: RekeyInfoFor,
-    <T as Rekeyable>::RekeyInfo: Copy,
+    T: Rekeyable<Group = Ristretto255> + HasStructure + Serialize + DeserializeOwned + 'static,
+    PublicKeyOf<T>: Serialize + DeserializeOwned,
+    T::RekeyInfo: RekeyInfoFor + RekeyPublicKey<PublicKeyOf<T>> + 'static,
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
-    let batch_size = request.encrypted.len();
 
     debug!(
-        "Processing batch rekey request: session={:?}→{:?} count={} {}",
-        request.session_from, request.session_to, batch_size, *user
+        "Processing batch rekey request: session={:?}→{:?} {}",
+        request.session_from, request.session_to, *user
     );
     validate_rekey_request(&request.session_to, &user, session_storage.as_ref())?;
 
     let rekey_info =
         T::RekeyInfo::rekey_info_for(&pep_system, &request.session_from, &request.session_to);
 
-    let mut encrypted = request.encrypted.clone();
-    let mut rng = rand::rng();
-    let msg_out = pep_system.rekey_batch(&mut encrypted, &rekey_info, &mut rng)?;
+    let (result, batch_size) = convert_batch(request.encrypted, move |batch| {
+        batch.rekey(&rekey_info, &mut rand::rng())
+    })
+    .await?;
 
     info!(
         "Rekeyed batch: session={:?}→{:?} count={} {}",
         request.session_from, request.session_to, batch_size, *user
     );
 
-    Ok(HttpResponse::Ok().json(RekeyBatchResponse {
-        result: Vec::from(msg_out),
-    }))
+    Ok(HttpResponse::Ok().json(RekeyBatchResponse { result }))
 }
 
 pub async fn transcrypt<T>(
@@ -316,7 +353,9 @@ pub async fn transcrypt<T>(
     user: web::ReqData<AuthInfo>,
 ) -> Result<HttpResponse, PAASServerError>
 where
-    T: Transcryptable + Serialize,
+    T: Transcryptable<Group = Ristretto255> + Serialize + DeserializeOwned,
+    PublicKeyOf<T>: Serialize + DeserializeOwned,
+    TranscryptionInfo: RekeyPublicKey<PublicKeyOf<T>>,
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
@@ -366,14 +405,20 @@ where
         &request.session_to,
     );
 
-    let result = pep_system.transcrypt(&request.encrypted, &transcryption_info);
+    let result = pep_system.transcrypt(
+        &request.encrypted,
+        &transcryption_info,
+        &request.public_key,
+        &mut rand::rng(),
+    );
+    let public_key = transcryption_info.rekey_public_key(&request.public_key);
 
     info!(
         "Transcrypted: domain={:?}→{:?} session={:?}→{:?} {}",
         request.domain_from, request.domain_to, request.session_from, request.session_to, *user
     );
 
-    Ok(HttpResponse::Ok().json(TranscryptionResponse { result }))
+    Ok(HttpResponse::Ok().json(TranscryptionResponse { result, public_key }))
 }
 
 pub async fn transcrypt_batch<T>(
@@ -384,20 +429,16 @@ pub async fn transcrypt_batch<T>(
     user: web::ReqData<AuthInfo>,
 ) -> Result<HttpResponse, PAASServerError>
 where
-    T: Transcryptable + Serialize + HasStructure + Clone,
+    T: Transcryptable<Group = Ristretto255> + HasStructure + Serialize + DeserializeOwned + 'static,
+    PublicKeyOf<T>: Serialize + DeserializeOwned,
+    TranscryptionInfo: RekeyPublicKey<PublicKeyOf<T>>,
 {
     let session_storage = session_storage.get_ref();
     let request = item.into_inner();
-    let batch_size = request.encrypted.len();
 
     debug!(
-        "Processing transcrypt batch request: domain={:?}→{:?} session={:?}→{:?} count={} {}",
-        request.domain_from,
-        request.domain_to,
-        request.session_from,
-        request.session_to,
-        batch_size,
-        *user
+        "Processing transcrypt batch request: domain={:?}→{:?} session={:?}→{:?} {}",
+        request.domain_from, request.domain_to, request.session_from, request.session_to, *user
     );
 
     if !access_rules.has_access(&user, &request.domain_from, &request.domain_to) {
@@ -440,12 +481,10 @@ where
         &request.session_to,
     );
 
-    let mut rng = rand::rng();
-    let msg_out = pep_system.transcrypt_batch(
-        &mut request.encrypted.into_boxed_slice(),
-        &transcryption_info,
-        &mut rng,
-    )?;
+    let (result, batch_size) = convert_batch(request.encrypted, move |batch| {
+        batch.transcrypt(&transcryption_info, &mut rand::rng())
+    })
+    .await?;
 
     info!(
         "Transcrypted: domain={:?}→{:?} session={:?}→{:?} count={} {}",
@@ -457,7 +496,5 @@ where
         *user
     );
 
-    Ok(HttpResponse::Ok().json(TranscryptionBatchResponse {
-        result: Vec::from(msg_out),
-    }))
+    Ok(HttpResponse::Ok().json(TranscryptionBatchResponse { result }))
 }

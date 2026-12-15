@@ -37,7 +37,7 @@ pub struct SimpleTokenValidator {
 impl SimpleTokenValidator {
     pub fn load(file_path: &str) -> Self {
         let file = std::fs::read_to_string(file_path).expect("Failed to read access rules file");
-        let users = serde_yml::from_str(&file).expect("Failed to parse access rules file");
+        let users = serde_norway::from_str(&file).expect("Failed to parse access rules file");
         Self::new(users)
     }
     pub fn new(users: Vec<User>) -> Self {
