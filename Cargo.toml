@@ -22,7 +22,7 @@ path = "src/lib.rs"
 
 [dependencies]
 actix-web = { version = "4", default-features = false, features = ["macros"] }
-actix-web-httpauth = "0.8"
+actix-web-httpauth = "0.9"
 actix-cors = "0.7.1"
 jsonwebtoken = {features = ["use_pem", "rust_crypto"], version = "12.0" }
 jwks_client_rs = "0.6.0"
